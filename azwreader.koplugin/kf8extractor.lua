@@ -5,6 +5,7 @@
 local DataStorage = require("datastorage")
 local logger = require("logger")
 local util = require("util")
+local lfs = require("libs/libkoreader-lfs")
 
 local M = {}
 local NULL_INDEX = 0xFFFFFFFF
@@ -458,6 +459,79 @@ local function image_ext(data)
     if data:sub(1, 2) == "BM" then return "bmp" end
 end
 
+local function image_size(data)
+    if data:sub(1, 3) == "\255\216\255" then
+        local pos = 3
+        while pos + 8 < #data do
+            if data:byte(pos) ~= 0xFF then pos = pos + 1
+            else
+                local marker = data:byte(pos + 1)
+                if marker == 0xD8 or marker == 0x01 or (marker >= 0xD0 and marker <= 0xD7) then
+                    pos = pos + 2
+                else
+                    local len = data:byte(pos + 2) * 256 + data:byte(pos + 3)
+                    if (marker >= 0xC0 and marker <= 0xCF) and marker ~= 0xC4 and marker ~= 0xC8 and marker ~= 0xCC then
+                        local h = data:byte(pos + 5) * 256 + data:byte(pos + 6)
+                        local w = data:byte(pos + 7) * 256 + data:byte(pos + 8)
+                        if w > 0 and h > 0 then return w, h end
+                        return nil
+                    end
+                    if len < 2 then return nil end
+                    pos = pos + 2 + len
+                end
+            end
+        end
+    elseif data:sub(1, 8) == "\137PNG\13\10\26\10" and data:sub(13, 16) == "IHDR" then
+        local w, h = u32(data, 17), u32(data, 21)
+        if w > 0 and h > 0 then return w, h end
+    elseif data:sub(1, 4) == "GIF8" then
+        local w = data:byte(7) + data:byte(8) * 256
+        local h = data:byte(9) + data:byte(10) * 256
+        if w > 0 and h > 0 then return w, h end
+    elseif data:sub(1, 2) == "BM" and #data >= 26 then
+        local w = data:byte(19) + data:byte(20) * 256 + data:byte(21) * 65536
+        local h = data:byte(23) + data:byte(24) * 256 + data:byte(25) * 65536
+        if w > 0 and h > 0 then return w, h end
+    end
+    return nil
+end
+
+-- Return the full span [start, end] of the div opening at pos, balancing nested divs.
+local function find_div_span(s, pos)
+    local depth = 0
+    local p = pos
+    while true do
+        local a, b, close = s:find("<(%/?)[dD][iI][vV][%s>]", p)
+        if not a then return nil end
+        -- self-closing <div .../> does not open depth
+        local open_end = s:find(">", a)
+        local self_close = s:sub(open_end - 1, open_end - 1) == "/"
+        if close == "/" then
+            depth = depth - 1
+            if depth == 0 then return pos, b end
+        elseif not self_close then
+            depth = depth + 1
+        end
+        p = open_end + 1
+    end
+end
+
+local function is_comic_part(chunk)
+    if not chunk:find("<img", 1, true) then return false end
+    local rest = chunk
+    local search_pos = 1
+    while true do
+        local ps = rest:find('<div[^>]*id="panels"', search_pos)
+        if not ps then break end
+        local s, e = find_div_span(rest, ps)
+        if not s then return false end
+        rest = rest:sub(1, s - 1) .. rest:sub(e + 1)
+        search_pos = s
+    end
+    local text = rest:gsub("<[^>]+>", ""):gsub("&nbsp;", ""):gsub("%s+", "")
+    return text == ""
+end
+
 local function trim(s)
     return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
@@ -825,7 +899,47 @@ local function promote_toc_headings(body, toc)
     return body
 end
 
+local function ser_val(v)
+    local t = type(v)
+    if t == "number" or t == "boolean" then return tostring(v) end
+    if t == "string" then return string.format("%q", v) end
+    if t == "table" then
+        local out = {}
+        for k, val in pairs(v) do
+            local key = type(k) == "string" and ("[" .. string.format("%q", k) .. "]") or ("[" .. k .. "]")
+            out[#out + 1] = key .. "=" .. ser_val(val)
+        end
+        return "{" .. table.concat(out, ",") .. "}"
+    end
+    return "nil"
+end
+
 function M.extract(path)
+    -- Fast path: reuse previously extracted HTML/images if source file is unchanged.
+    local st = lfs.attributes(path)
+    local cache_root = DataStorage:getDataDir() .. "/cache/azwreader"
+    local meta_cache = cache_root .. "/meta_" .. tostring(path):gsub("[^%w]", "_"):sub(-120) .. ".lua"
+    if st then
+        local mf = io.open(meta_cache, "rb")
+        if mf then
+            local body = mf:read("*a")
+            mf:close()
+            local okm, mc = pcall(function() return assert(loadstring(body, "azwmeta"))() end)
+            if okm and type(mc) == "table" and mc.mtime == st.modification and mc.size == st.size then
+                local cd = io.open(mc.done_path, "r")
+                local hf = cd and io.open(mc.html_path, "r")
+                if hf then hf:close() end
+                if cd then
+                    cd:close()
+                    if hf then
+                        logger.info("AZW/KF8 Reader: using cached extraction", mc.html_path)
+                        return mc.info
+                    end
+                end
+            end
+        end
+    end
+
     local raw = read_all(path)
     local sections = section_table(raw)
     local header = sections[1]
@@ -1011,13 +1125,13 @@ function M.extract(path)
     end
 
     local unique_id = u32(header, 32)
-    local cache_root = DataStorage:getDataDir() .. "/cache/azwreader"
     util.makePath(cache_root)
-    local cache_dir = string.format("%s/v0101_%08x_%d", cache_root, unique_id, #raw)
+    local cache_dir = string.format("%s/v0103_%08x_%d", cache_root, unique_id, #raw)
     util.makePath(cache_dir)
     local html_path = cache_dir .. "/book.html"
 
     local resource_map = {}
+    local resource_dims = {}
     if first_image ~= NULL_INDEX and first_image < #sections then
         local ridx = 1
         for sec0 = first_image, #sections - 1 do
@@ -1027,6 +1141,8 @@ function M.extract(path)
                 local name = string.format("res%04d.%s", ridx, ext)
                 write_all(cache_dir .. "/" .. name, data)
                 resource_map[ridx] = name
+                local iw, ih = image_size(data)
+                if iw and ih then resource_dims[name] = { iw, ih } end
             end
             ridx = ridx + 1
         end
@@ -1115,6 +1231,13 @@ function M.extract(path)
     end
 
     local body = extract_bodies(parts)
+    -- Drop fixed pixel width/height on <img> so CREngine scales full-page
+    -- comic panels to the available page area (KOReader disables embedded CSS).
+    body = body:gsub('<img%s([^>]*)>', function(attrs)
+        attrs = attrs:gsub('%s*[wW][iI][dD][tT][hH]%s*=%s*"[^"]*"', '')
+        attrs = attrs:gsub('%s*[hH][eE][iI][gG][hH][tT]%s*=%s*"[^"]*"', '')
+        return '<img ' .. attrs .. '>'
+    end)
     body = body:gsub("kindle:embed:([0-9A-Va-v]+)[^\"']*", function(id)
         local n = base32_decode(id)
         return (n and resource_map[n]) or ""
@@ -1158,25 +1281,96 @@ function M.extract(path)
         end
     end
 
+    local html_style = '<style>.azw-part{display:block} .azw-part + div[style]{height:0} h1.azw-chapter-number,h2.azw-chapter-title,h1.azw-chapter-heading{display:block;font-weight:normal;margin:0;text-indent:0;page-break-before:auto;page-break-after:avoid} img{max-width:100%;height:auto;margin:0;padding:0;border:0}</style>'
+    local is_comic = false
+    local comic_images = nil
+
+    -- Pure comic detection: every .azw-part holds an <img> and no prose outside
+    -- Kindle's empty absolute-positioned #panels boxes. Keep DOM node positions
+    -- (bookmarks/xpointers) intact and only tag <img> with per-image classes.
+    local part_pos = {}
+    for s, e in body:gmatch('()<div class="azw%-part"[^>]*>') do
+        part_pos[#part_pos + 1] = { s = s, tag_end = e }
+    end
+    if #part_pos >= 10 then
+        local all_comic = true
+        local image_counts = {}
+        for i, p in ipairs(part_pos) do
+            local part_end = (part_pos[i + 1] and part_pos[i + 1].s - 1) or #body
+            local chunk = body:sub(p.s, part_end)
+            if not is_comic_part(chunk) then
+                all_comic = false
+                break
+            end
+            local n_imgs = 0
+            for _ in chunk:gmatch("<img%s") do n_imgs = n_imgs + 1 end
+            image_counts[#image_counts + 1] = n_imgs
+        end
+        if all_comic then
+            is_comic = true
+            comic_images = {}
+            local idx = 0
+            body = body:gsub('<img([^>]*)>', function(attrs)
+                local name = attrs:match('src="(res%d+%.[a-z]+)"')
+                if not name then return '<img' .. attrs .. '>' end
+                idx = idx + 1
+                local dim = resource_dims[name]
+                local w = dim and dim[1] or 0
+                local h = dim and dim[2] or 0
+                comic_images[idx] = { w, h }
+                local keep = {}
+                for k, v in attrs:gmatch('([%w:_%-]+)%s*=%s*"([^"]*)"') do
+                    local lk = k:lower()
+                    if lk ~= "src" and lk ~= "width" and lk ~= "height" and lk ~= "style" and lk ~= "class" then
+                        keep[#keep + 1] = k .. '="' .. v .. '"'
+                    end
+                end
+                return string.format('<img class="azwi%d" src="%s" %s/>', idx, name, table.concat(keep, " "))
+            end)
+            -- Drop the redundant page-break spacer divs between parts (pure layout nodes)
+            body = body:gsub('<div style="page%-break%-before:%s*always"></div>', '')
+            html_style = '<style>'
+                .. '.azw-part{display:block;margin:0;padding:0;line-height:0;font-size:0;text-align:center;page-break-after:always}'
+                .. '.azw-part:last-child{page-break-after:auto}'
+                .. '.azw-part div{margin:0;padding:0;border:0;line-height:0;font-size:0}'
+                .. '#panels{display:none}'
+                .. 'body{margin:0;padding:0} img{margin:0;padding:0;border:0;display:inline-block}'
+                .. '</style>'
+        end
+    end
+
     local html = table.concat({
         '<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"><head>',
         '<meta charset="utf-8" />',
         metadata.title and ('<title>' .. html_escape(metadata.title) .. '</title>') or '',
         metadata.author and ('<meta name="author" content="' .. html_escape(metadata.author) .. '" />') or '',
-        '<style>.azw-part{display:block} .azw-part + div[style]{height:0} h1.azw-chapter-number,h2.azw-chapter-title,h1.azw-chapter-heading{display:block;font-weight:normal;margin:0;text-indent:0;page-break-before:auto;page-break-after:avoid}</style>',
+        html_style,
         table.concat(css_links, "\n"),
         '</head><body>', body, '</body></html>'
     }, "\n")
 
     write_all(html_path, html)
-    logger.info("AZW/KF8 Reader: extracted", path, "to", html_path,
-        "parts", #parts, "flows", #flows, "resources", #sections - first_image)
-    return {
+    local result = {
         html_path = html_path,
         cover_path = cover_path,
         metadata = metadata,
         toc = toc,
+        is_comic = is_comic,
+        comic_images = comic_images,
     }
+    if st then
+        local done_path = cache_dir .. "/.done"
+        write_all(done_path, "1")
+        write_all(meta_cache .. ".tmp", "return " .. ser_val({
+            mtime = st.modification, size = st.size,
+            html_path = html_path, done_path = done_path, info = result,
+        }))
+        os.rename(meta_cache .. ".tmp", meta_cache)
+    end
+    logger.info("AZW/KF8 Reader: extracted", path, "to", html_path,
+        "parts", #parts, "flows", #flows, "resources", #sections - first_image,
+        "comic", is_comic)
+    return result
 end
 
 return M
