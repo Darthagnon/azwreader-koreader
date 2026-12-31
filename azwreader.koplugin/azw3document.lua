@@ -31,6 +31,50 @@ function AZW3Document:loadDocument(full_document)
     return self._loaded
 end
 
+-- Build the per-image width CSS appended to KOReader's stylesheet. It goes
+-- through the user stylesheet (not embedded CSS), so it works even when the
+-- reader's global "Embedded CSS" setting is off.
+function AZW3Document:getComicCSS(appended_extra, reserve_top, reserve_bottom)
+    local imgs = self._azw_info and self._azw_info.comic_images
+    if not self._azw_info or not self._azw_info.is_comic or not imgs or #imgs == 0 then
+        return appended_extra
+    end
+    local Screen = require("device").screen
+    local m = self._document:getPageMargins() or {}
+    local ml, mt = m.left or m[1] or 0, m.top or m[2] or 0
+    local mr, mb = m.right or m[3] or 0, m.bottom or m[4] or 0
+    local pw = Screen:getWidth() - ml - mr
+    local ph = Screen:getHeight() - mt - mb
+    if pw <= 0 or ph <= 0 then return appended_extra end
+    -- Page height already excludes page margins and sits above the status bar;
+    -- only subtract an actual header height if ReaderView reports one.
+    reserve_top = reserve_top or self._reserve_top or 0
+    reserve_bottom = reserve_bottom or self._reserve_bottom or 0
+    local max_h = math.max(200, ph - reserve_top - reserve_bottom + 5)
+    local rules = {}
+    for i, d in ipairs(imgs) do
+        local w, h = d[1], d[2]
+        if w > 0 and h > 0 then
+            -- Scale strictly to fit the page box so a page is never split in two,
+            -- and use display:block to kill the inline baseline gap under images.
+            local target_w = math.min(pw, max_h * w / h)
+            local pct = target_w / pw * 100
+            rules[#rules + 1] = string.format(".azwi%d{width:%.2f%%;height:auto;display:block;margin:0 auto}", i, pct)
+        end
+    end
+    local layout = table.concat({
+        "@page{margin:0}",
+        "body{margin:0;padding:0}",
+        ".azw-part{display:block;margin:0;padding:0;line-height:0;font-size:0;text-align:center;page-break-after:always}",
+        ".azw-part:last-child{page-break-after:auto}",
+        ".azw-part div{margin:0;padding:0;border:0;line-height:0;font-size:0}",
+        "#panels{display:none}",
+        "img{margin:0;padding:0;border:0;display:inline-block}",
+        table.concat(rules, "\n"),
+    }, "\n")
+    return (appended_extra or "") .. "\n" .. layout
+end
+
 
 function AZW3Document:getToc()
     local source_toc = self._azw_info and self._azw_info.toc
